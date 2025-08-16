@@ -10,14 +10,14 @@ const { fetchLeetCodeData } = require("../services/leetcodeService");
 
 const router = express.Router();
 
-// Multer disk storage (reuses same uploads folder)
+// Multer disk storage
 const storage = multer.diskStorage({
   destination: (req, file, cb) => cb(null, "uploads/"),
   filename: (req, file, cb) => cb(null, Date.now() + "-" + file.originalname)
 });
 const upload = multer({ storage, limits: { fileSize: 15 * 1024 * 1024 } }); // 15MB
 
-// Simple concurrency runner: runs task functions with concurrency limit
+// Concurrency runner
 async function runWithConcurrency(tasks, limit = 5) {
   let i = 0;
   const results = new Array(tasks.length);
@@ -25,11 +25,7 @@ async function runWithConcurrency(tasks, limit = 5) {
     while (true) {
       const idx = i++;
       if (idx >= tasks.length) break;
-      try {
-        results[idx] = await tasks[idx]();
-      } catch (e) {
-        results[idx] = null;
-      }
+      try { results[idx] = await tasks[idx](); } catch { results[idx] = null; }
     }
   }
   const workers = [];
@@ -38,34 +34,19 @@ async function runWithConcurrency(tasks, limit = 5) {
   return results;
 }
 
-// Heuristic to find column keys for name & handle
+// Detect columns
 function detectColumns(sampleRow = {}) {
-  const keys = Object.keys(sampleRow).map(k => k.toLowerCase());
-  let nameKey = null;
-  let handleKey = null;
-
-  // name candidates
+  const keys = Object.keys(sampleRow);
+  let nameKey = null, handleKey = null;
   const nameCandidates = ["name", "student", "full name", "student name"];
-  const handleCandidates = [
-    "handle",
-    "leetcode",
-    "leetcode handle",
-    "lc",
-    "username",
-    "user",
-    "handle name"
-  ];
-
-  for (const k of Object.keys(sampleRow)) {
+  const handleCandidates = ["handle","leetcode","leetcode handle","lc","username","user","handle name","leetcodehandle"];
+  for (const k of keys) {
     const kl = k.toLowerCase();
     if (!nameKey && nameCandidates.some(c => kl.includes(c))) nameKey = k;
     if (!handleKey && handleCandidates.some(c => kl.includes(c))) handleKey = k;
   }
-
-  // fallback: first column = name, second = handle
-  if (!nameKey && keys.length >= 1) nameKey = Object.keys(sampleRow)[0];
-  if (!handleKey && keys.length >= 2) handleKey = Object.keys(sampleRow)[1];
-
+  if (!nameKey && keys.length >= 1) nameKey = keys[0];
+  if (!handleKey && keys.length >= 2) handleKey = keys[1];
   return { nameKey, handleKey };
 }
 
@@ -80,137 +61,170 @@ router.post("/", upload.single("file"), async (req, res) => {
     const sheet = workbook.Sheets[sheetName];
     const rows = xlsx.utils.sheet_to_json(sheet, { defval: "" });
 
-    // cleanup file
-    try { fs.unlinkSync(filePath); } catch (e) { /* ignore */ }
+    // cleanup
+    try { fs.unlinkSync(filePath); } catch {}
 
     if (!rows || rows.length === 0) {
       return res.status(400).json({ message: "Excel sheet is empty or not readable" });
     }
 
-    // Detect keys and build students array
     const { nameKey, handleKey } = detectColumns(rows[0]);
-    const students = rows.map(r => {
-      return {
-        name: (r[nameKey] || "").toString().trim(),
-        handle: (r[handleKey] || r["handle"] || r["leetcode"] || "").toString().trim()
-      };
-    }).filter(s => s.handle && s.handle.length > 0);
+    const students = rows.map(r => ({
+      name: (r[nameKey] || r.Name || "").toString().trim(),
+      handle: (
+        r[handleKey] || r["handle"] || r["leetcode"] || r["LeetCode"] ||
+        r["leetcodeHandle"] || r["LeetCodeHandle"] || r["username"] || r["Username"] || ""
+      ).toString().trim()
+    })).filter(s => s.handle);
 
     if (students.length === 0) {
       return res.status(400).json({ message: "No leetcode handles found in the sheet" });
     }
 
-    // Optionally limit to avoid huge loads
     const MAX = 300;
     if (students.length > MAX) {
-      // you can change this behavior if you want
       return res.status(400).json({ message: `Too many rows (max ${MAX}). Reduce and try again.` });
     }
 
-    // Prepare tasks to fetch leetcode data
+    // Fetch data
     const tasks = students.map(s => async () => {
       const data = await fetchLeetCodeData(s.handle);
-      // normalize returned fields - adapt if your service uses different names
-      const rating = data.contestRating ?? data.rating ?? 0;
-      const problemsSolved = data.questionsSolved ?? data.problemsSolved ?? data.totalSolved ?? 0;
+      const ratingRaw = data.rating ?? data.contestRating ?? 0;               // already ceil'd
+      const problemsSolvedRaw = data.problemsSolved ?? data.totalSolved ?? 0;
+      const solvedLast30Days = data.activity?.solvedLast30Days ?? data.solvedLast30Days ?? 0;
+      const longestStreakDays = data.activity?.longestStreakDays ?? data.longestStreakDays ?? 0;
+      const globalRank = data.globalRank ?? 0;
       return {
         name: s.name || data.name || s.handle,
         handle: s.handle,
-        rating: Number(rating) || 0,
-        problemsSolved: Number(problemsSolved) || 0
+        rating: Number(ratingRaw) || 0,
+        problemsSolved: Number(problemsSolvedRaw) || 0,
+        solvedLast30Days: Number(solvedLast30Days) || 0,
+        longestStreakDays: Number(longestStreakDays) || 0,
+        globalRank: Number(globalRank) || 0
       };
     });
 
-    // Run with concurrency 5 (safe default)
     const results = await runWithConcurrency(tasks, 5);
+    const validResults = results.map(r => r || ({
+      name: "", handle: "", rating: 0, problemsSolved: 0, solvedLast30Days: 0, longestStreakDays: 0, globalRank: 0
+    }));
 
-    // Sort by rating desc, then problemsSolved desc
-    const validResults = results.map(r => r || { name: "", handle: "", rating: 0, problemsSolved: 0 });
-    validResults.sort((a, b) => {
-      if (b.rating === a.rating) return b.problemsSolved - a.problemsSolved;
-      return b.rating - a.rating;
+    // Rated-first ranking logic
+    const rated = validResults.filter(r => r.rating > 0);
+    const unrated = validResults.filter(r => r.rating === 0);
+
+    rated.sort((a, b) => {
+      if (b.rating !== a.rating) return b.rating - a.rating;
+      return b.problemsSolved - a.problemsSolved;
     });
+    unrated.sort((a, b) => b.problemsSolved - a.problemsSolved);
 
-    // Add rank
-    validResults.forEach((r, idx) => r.rank = idx + 1);
+    const finalResults = [...rated, ...unrated];
+    finalResults.forEach((r, idx) => (r.rank = idx + 1));
 
-    // Generate PDF and stream back
+    // PDF (LANDSCAPE to fit extra columns)
     res.setHeader("Content-Type", "application/pdf");
     res.setHeader("Content-Disposition", "attachment; filename=leetcode_rankings.pdf");
 
-    const doc = new PDFDocument({ margin: 50, size: "A4" });
+    const doc = new PDFDocument({ margin: 50, size: "A4", layout: "landscape" });
     doc.pipe(res);
 
-    // Title
+    // Title + subtitle
     doc.fontSize(18).font("Helvetica-Bold").text("LeetCode Rankings", { align: "center" });
-    doc.moveDown(1);
+    doc.moveDown(0.2);
+    doc.fontSize(10).font("Helvetica").text(
+      `Ranked by rating (ceil), ties by total solved; unrated placed after rated • Users: ${finalResults.length} • Generated: ${new Date().toLocaleString()}`,
+      { align: "center" }
+    );
+    doc.moveDown(0.8);
 
-    // Table layout settings
-    const startX = 50;
-    const totalWidth = 500; // A4 - margins ~= 500
+    // Table layout
+    const startX = 40;
+    const totalWidth = 740; // approx A4 landscape inner width
     const colWidths = {
       rank: 40,
-      name: 200,
+      name: 180,
       handle: 140,
       rating: 60,
-      solved: 60
+      solved: 70,
+      last30: 70,
+      longest: 70,
+      gRank: 70
     };
     const colX = {
       rank: startX,
       name: startX + colWidths.rank,
       handle: startX + colWidths.rank + colWidths.name,
       rating: startX + colWidths.rank + colWidths.name + colWidths.handle,
-      solved: startX + colWidths.rank + colWidths.name + colWidths.handle + colWidths.rating
+      solved: startX + colWidths.rank + colWidths.name + colWidths.handle + colWidths.rating,
+      last30: startX + colWidths.rank + colWidths.name + colWidths.handle + colWidths.rating + colWidths.solved,
+      longest: startX + colWidths.rank + colWidths.name + colWidths.handle + colWidths.rating + colWidths.solved + colWidths.last30,
+      gRank: startX + colWidths.rank + colWidths.name + colWidths.handle + colWidths.rating + colWidths.solved + colWidths.last30 + colWidths.longest
     };
 
     let y = doc.y + 10;
-    const rowHeight = 22;
+    const rowHeight = 36;
 
     // Header
     doc.save();
     doc.rect(startX - 6, y - 6, totalWidth + 12, rowHeight + 8).fill("#eeeeee");
-    doc.fillColor("black");
-    doc.font("Helvetica-Bold").fontSize(11);
-    doc.text("Rank", colX.rank, y, { width: colWidths.rank, align: "left" });
-    doc.text("Name", colX.name, y, { width: colWidths.name, align: "left" });
-    doc.text("Handle", colX.handle, y, { width: colWidths.handle, align: "left" });
+    doc.fillColor("black").font("Helvetica-Bold").fontSize(10);
+    doc.text("Rank",   colX.rank,   y, { width: colWidths.rank,   align: "left"  });
+    doc.text("Name",   colX.name,   y, { width: colWidths.name,   align: "left"  });
+    doc.text("Handle", colX.handle, y, { width: colWidths.handle, align: "left"  });
     doc.text("Rating", colX.rating, y, { width: colWidths.rating, align: "right" });
     doc.text("Solved", colX.solved, y, { width: colWidths.solved, align: "right" });
+    doc.text("Last 30d", colX.last30, y, { width: colWidths.last30, align: "right" });
+    doc.text("Longest Streak", colX.longest, y, { width: colWidths.longest, align: "right" });
+    doc.text("Global Rank", colX.gRank, y, { width: colWidths.gRank, align: "right" });
     doc.restore();
     y += rowHeight + 6;
 
-    // Horizontal divider
+    // Divider
     doc.moveTo(startX - 6, y - 6).lineTo(startX - 6 + totalWidth + 12, y - 6).stroke();
 
-    // Rows with pagination
-    doc.font("Helvetica").fontSize(10);
-    for (let i = 0; i < validResults.length; i++) {
-      const row = validResults[i];
+    // Rows
+    doc.font("Helvetica").fontSize(9);
+    for (let i = 0; i < finalResults.length; i++) {
+      const row = finalResults[i];
 
-      // page break if needed
+      // page break
       if (y + rowHeight > doc.page.height - doc.page.margins.bottom - 20) {
-        doc.addPage();
+        doc.addPage({ size: "A4", layout: "landscape", margin: 50 });
         y = doc.y + 10;
+        // Re-draw header on new page
+        doc.save();
+        doc.rect(startX - 6, y - 6, totalWidth + 12, rowHeight + 8).fill("#eeeeee");
+        doc.fillColor("black").font("Helvetica-Bold").fontSize(10);
+        doc.text("Rank",   colX.rank,   y, { width: colWidths.rank,   align: "left"  });
+        doc.text("Name",   colX.name,   y, { width: colWidths.name,   align: "left"  });
+        doc.text("Handle", colX.handle, y, { width: colWidths.handle, align: "left"  });
+        doc.text("Rating", colX.rating, y, { width: colWidths.rating, align: "right" });
+        doc.text("Solved", colX.solved, y, { width: colWidths.solved, align: "right" });
+        doc.text("Last 30d", colX.last30, y, { width: colWidths.last30, align: "right" });
+        doc.text("Longest Streak", colX.longest, y, { width: colWidths.longest, align: "right" });
+        doc.text("Global Rank", colX.gRank, y, { width: colWidths.gRank, align: "right" });
+        doc.restore();
+        y += rowHeight + 6;
+        doc.moveTo(startX - 6, y - 6).lineTo(startX - 6 + totalWidth + 12, y - 6).stroke();
       }
 
-      // alternating background
-      if (i % 2 === 0) {
-        doc.save();
-        doc.rect(startX - 6, y - 4, totalWidth + 12, rowHeight + 6).fill("#ffffff");
-        doc.restore();
-      } else {
-        doc.save();
-        doc.rect(startX - 6, y - 4, totalWidth + 12, rowHeight + 6).fill("#fafafa");
-        doc.restore();
-      }
+      // Alt row
+      doc.save();
+      doc.rect(startX - 6, y - 4, totalWidth + 12, rowHeight + 6).fill(i % 2 ? "#fafafa" : "#ffffff");
+      doc.restore();
 
-      // text
+      // Cells
       doc.fillColor("black");
       doc.text(String(row.rank), colX.rank, y, { width: colWidths.rank, align: "left" });
       doc.text(row.name || "-", colX.name, y, { width: colWidths.name, align: "left" });
       doc.text(row.handle || "-", colX.handle, y, { width: colWidths.handle, align: "left" });
       doc.text(String(row.rating || 0), colX.rating, y, { width: colWidths.rating, align: "right" });
       doc.text(String(row.problemsSolved || 0), colX.solved, y, { width: colWidths.solved, align: "right" });
+      doc.text(String(row.solvedLast30Days || 0), colX.last30, y, { width: colWidths.last30, align: "right" });
+      doc.text(String(row.longestStreakDays || 0), colX.longest, y, { width: colWidths.longest, align: "right" });
+      doc.text(row.globalRank ? String(row.globalRank) : "-", colX.gRank, y, { width: colWidths.gRank, align: "right" });
 
       y += rowHeight;
     }
